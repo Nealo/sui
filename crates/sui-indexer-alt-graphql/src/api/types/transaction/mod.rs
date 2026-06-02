@@ -112,40 +112,6 @@ impl TransactionConnection {
     }
 }
 
-impl TxCursor {
-    /// The `tx_sequence_number` for a Postgres-path cursor, or `None` for an
-    /// opaque bitmap cursor.
-    fn seq(&self) -> Option<u64> {
-        match self {
-            TxCursor::Seq(s) => Some(*s),
-            TxCursor::Opaque(_) => None,
-        }
-    }
-}
-
-pub(crate) struct TransactionConnection {
-    pub edges: Vec<Edge<String, Transaction, EmptyFields>>,
-    pub page_info: PageInfo,
-}
-
-#[Object]
-impl TransactionConnection {
-    /// Information to aid in pagination.
-    async fn page_info(&self) -> &PageInfo {
-        &self.page_info
-    }
-
-    /// A list of edges.
-    async fn edges(&self) -> &[Edge<String, Transaction, EmptyFields>] {
-        &self.edges
-    }
-
-    /// A list of nodes.
-    async fn nodes(&self) -> Vec<&Transaction> {
-        self.edges.iter().map(|e| &e.node).collect()
-    }
-}
-
 /// Description of a transaction, the unit of activity on Sui.
 #[Object]
 impl Transaction {
@@ -386,7 +352,7 @@ impl Transaction {
         // reader is present in the context. `kind` has no bitmap dimension and stays on Postgres.
         if filter.kind.is_none() {
             if let Some(reader) = ctx.data_opt::<LedgerGrpcReader>() {
-                return Self::paginate_bitmap(ctx, reader, scope, page, filter).await;
+                return Self::paginate_bitmap(reader, scope, page, filter).await;
             }
         }
 
@@ -442,7 +408,6 @@ impl Transaction {
     /// Serve transaction pagination by streaming the roaring-bitmap index. Returns pages that may
     /// be partially filled, with valid cursors if there are more pages to paginate through.
     async fn paginate_bitmap(
-        ctx: &Context<'_>,
         reader: &LedgerGrpcReader,
         scope: Scope,
         page: Page<CTransaction>,
@@ -490,14 +455,14 @@ impl Transaction {
         request.read_mask = Some(FieldMask::from_paths(["digest"]));
         request.start_checkpoint = Some(*cp_bounds.start());
         // `cp_bounds` end is inclusive; the request bound is exclusive.
-        request.end_checkpoint = Some(*cp_bounds.end() + 1);
+        request.end_checkpoint = Some(cp_bounds.end().saturating_add(1));
         request.filter = filter.to_bitmap_filter();
         request.options = Some(options);
 
         let result = reader
             .list_transactions(request)
             .await
-            .map_err(|e| anyhow::anyhow!("ListTransactions request failed: {e}"))?;
+            .context("Failed to list transactions")?;
 
         build_bitmap_connection(scope, &page, result)
     }
@@ -557,6 +522,17 @@ impl TransactionContents {
             scope: self.scope.clone(),
             contents: Some(Arc::new(transaction)),
         })
+    }
+}
+
+impl TxCursor {
+    /// The `tx_sequence_number` for a Postgres-path cursor, or `None` for an
+    /// opaque bitmap cursor.
+    fn seq(&self) -> Option<u64> {
+        match self {
+            TxCursor::Seq(s) => Some(*s),
+            TxCursor::Opaque(_) => None,
+        }
     }
 }
 
@@ -654,9 +630,8 @@ fn build_bitmap_connection(
         ));
     }
 
-    // Terminal-watermark fallback for cursors when edges are empty: lets a
-    // zero-edges partial response still carry a resume point. The encoded form
-    // matches the per-item edge cursor (BCS-encoded `TxCursor::Opaque`).
+    // On empty pages, the start and end cursors are the same. This is needed so that backwards
+    // pagination returns the exact previous page, at the cost of some re-scanning.
     let watermark_cursor = next_cursor_bytes
         .as_ref()
         .map(|bytes| BcsCursor::new(TxCursor::Opaque(bytes.to_vec())).encode_cursor());
