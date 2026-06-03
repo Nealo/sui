@@ -14,7 +14,7 @@ mod checked {
     use move_trace_format::format::MoveTraceBuilder;
     use move_vm_runtime::runtime::MoveRuntime;
     use mysten_common::{debug_fatal, in_test_configuration};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::{cell::RefCell, collections::HashSet, rc::Rc, sync::Arc};
     use sui_types::accumulator_root::{ACCUMULATOR_ROOT_CREATE_FUNC, ACCUMULATOR_ROOT_MODULE};
     use sui_types::balance::{
@@ -24,6 +24,7 @@ mod checked {
     use sui_types::coin_reservation::ParsedDigest;
     use sui_types::execution_params::ExecutionOrEarlyError;
     use sui_types::gas_coin::GAS;
+    use sui_types::gas_model::gas_predicates::use_step_gas_charging;
     use sui_types::messages_checkpoint::CheckpointTimestamp;
     use sui_types::metrics::ExecutionMetrics;
     use sui_types::object::OBJECT_START_VERSION;
@@ -63,7 +64,7 @@ mod checked {
     };
     use sui_types::effects::TransactionEffects;
     use sui_types::error::{ExecutionError, ExecutionErrorTrait};
-    use sui_types::execution::{ExecutionTiming, ResultWithTimings};
+    use sui_types::execution::{ExecutionTiming, ResultWithTimings, SharedInput};
     use sui_types::execution_status::{ExecutionErrorKind, ExecutionStatus};
     use sui_types::gas::GasCostSummary;
     use sui_types::gas::SuiGasStatus;
@@ -88,31 +89,9 @@ mod checked {
         sui_system_state::{ADVANCE_EPOCH_FUNCTION_NAME, SUI_SYSTEM_MODULE_NAME},
     };
 
-    // MAGIC CONSTANTS -- these are all mainnet-only hardcoded constants and should not be changed
-    // (but can be removed in future execution cuts).
-
-    /// Mainnet recovery point: the fix replays for transactions at/above this accumulator root
-    /// version and keeps the old behavior below it. A compiled constant (not a protocol flag)
-    /// because it had to take effect mid-epoch during recovery, when the network can't reconfigure.
-    const ADDRESS_BALANCE_SMASH_FIX_MIN_ACCUMULATOR_VERSION: SequenceNumber =
-        SequenceNumber::from_u64(692949576);
-
-    /// Mainnet settlement version at/above which an `InsufficientFundsForWithdraw` transaction
-    /// short-circuits execution entirely (zero-gas effects, mutable-input version bumps only),
-    /// superseding the address-balance gas-payment pruning hotfix. A compiled constant, not a
-    /// protocol flag, because it must take effect mid-epoch during recovery when the network cannot
-    /// reconfigure. Only consulted when an accumulator version is assigned (mainnet committed
-    /// execution); everywhere else the short-circuit is protocol gated (see
-    /// `should_short_circuit_insufficient_funds`).
-    ///
-    /// Value is the mainnet accumulator root version where the new binary was activated on the network.
-    const ADDRESS_BALANCE_SMASH_SHORT_CIRCUIT_MIN_ACCUMULATOR_VERSION: SequenceNumber =
-        SequenceNumber::from_u64(693531074);
-
-    /// Whether the *head* early error is `InsufficientFundsForWithdraw`. Used to gate the first
-    /// address-balance gas-payment pruning hotfix: the head error is the one surfaced as the
-    /// failure status, so keying off it (rather than any occurrence) keeps the pruning bit-for-bit
-    /// with the original single-error hotfix.
+    /// Whether the *head* early error is `InsufficientFundsForWithdraw`. The new-pipeline
+    /// (v15+) IFFW short-circuit triggers on this directly; `mod legacy` uses it inside its
+    /// protocol-gated hotfix predicates.
     fn head_error_is_insufficient_funds_for_withdraw(
         execution_params: &ExecutionOrEarlyError,
     ) -> bool {
@@ -124,58 +103,57 @@ mod checked {
         })
     }
 
-    /// Whether to prune the address-balance leg of gas smashing for an IFFW transaction. This is
-    /// the mainnet-only accumulator backfill that replays the pre-flag incident hotfix below the
-    /// short-circuit rollout point; once `early_exit_on_iffw` is set the short-circuit handles IFFW
-    /// upstream, so reaching here implies the flag is off (asserted below).
-    fn should_filter_address_balance_gas_smash(
-        execution_params: &ExecutionOrEarlyError,
+    /// Build the IFFW short-circuit response: bump versions of mutable inputs, emit effects
+    /// with a zero gas cost summary, and return an `InsufficientFundsForWithdraw` failure.
+    /// Shared between the new (v15+) pipeline's unconditional check and the legacy pipeline's
+    /// protocol-gated check — the response shape is identical regardless of which gate fired.
+    #[allow(clippy::type_complexity)]
+    fn respond_with_iffw_short_circuit<Mode: ExecutionMode>(
+        mut temporary_store: TemporaryStore<'_>,
+        shared_object_refs: Vec<SharedInput>,
+        mut transaction_dependencies: BTreeSet<TransactionDigest>,
+        transaction_digest: TransactionDigest,
+        gas_status: SuiGasStatus,
         protocol_config: &ProtocolConfig,
-    ) -> bool {
-        if !head_error_is_insufficient_funds_for_withdraw(execution_params) {
-            return false;
-        }
-        debug_assert!(
-            !protocol_config.early_exit_on_iffw(),
-            "Should not reach gas smashing filtering address balances if IFFW early exit is enabled"
+        epoch_id: EpochId,
+    ) -> (
+        InnerTemporaryStore,
+        SuiGasStatus,
+        TransactionEffects,
+        Vec<ExecutionTiming>,
+        Result<Mode::ExecutionResults, Mode::Error>,
+    ) {
+        temporary_store.ensure_active_inputs_mutated();
+        transaction_dependencies.remove(&TransactionDigest::genesis_marker());
+
+        let execution_error: Mode::Error =
+            ExecutionError::from_kind(ExecutionErrorKind::InsufficientFundsForWithdraw).into();
+        let status = ExecutionStatus::new_failure(execution_error.to_execution_failure());
+        let mut gas_meter = GasCharger::new(
+            transaction_digest,
+            PaymentKind::gasless(),
+            gas_status,
+            &mut temporary_store,
+            protocol_config,
         );
-        // In test/debug builds, always apply the fix unconditionally to match the behaviour of
-        // the 1.72 mainnet release (where it was deployed as an ungated hotfix).
-        in_test_configuration()
-            || protocol_config.early_exit_on_iffw()
-            || execution_params
-                .accumulator_version()
-                .is_some_and(|v| v >= ADDRESS_BALANCE_SMASH_FIX_MIN_ACCUMULATOR_VERSION)
-    }
 
-    /// Whether to short-circuit an IFFW transaction. When an accumulator version is assigned
-    /// (mainnet committed execution) it gates on the settlement-version rollout point; otherwise
-    /// (every other chain and non-committed paths, where no accumulator version is assigned) the
-    /// short-circuit applies based on `early_exit_on_iffw`.
-    fn should_short_circuit_insufficient_funds(
-        execution_params: &ExecutionOrEarlyError,
-        protocol_config: &ProtocolConfig,
-    ) -> bool {
-        // If no IFWWs, then does not apply
-        if !execution_params.early_errors().is_some_and(|errors| {
-            errors
-                .iter()
-                .any(|e| matches!(e, ExecutionErrorKind::InsufficientFundsForWithdraw))
-        }) {
-            return false;
-        }
+        let (inner, effects) = temporary_store.into_effects(
+            shared_object_refs,
+            &transaction_digest,
+            transaction_dependencies,
+            GasCostSummary::default(),
+            status,
+            &mut gas_meter,
+            epoch_id,
+        );
 
-        // In test/debug builds, always short-circuit unconditionally to match the behaviour of
-        // the 1.72 mainnet release (where it was deployed as an ungated hotfix).
-        if in_test_configuration() {
-            return true;
-        }
-
-        // otherwise gate by accumulator version (if present) or protocol flag
-        protocol_config.early_exit_on_iffw()
-            || execution_params
-                .accumulator_version()
-                .is_some_and(|v| v >= ADDRESS_BALANCE_SMASH_SHORT_CIRCUIT_MIN_ACCUMULATOR_VERSION)
+        (
+            inner,
+            gas_meter.into_gas_status(),
+            effects,
+            vec![],
+            Err(execution_error),
+        )
     }
 
     fn payment_kind(
@@ -307,44 +285,48 @@ mod checked {
             *epoch_id,
         );
 
-        // Short-circuit on InsufficientFundsForWithdraw: the transaction is guaranteed to fail
-        // and has nothing to execute, so skip the executor pipeline. Bump versions of mutable
-        // inputs (so locks advance) and emit effects with a zero gas cost summary. On mainnet
-        // committed execution this is gated on the settlement-version rollout point (below it we
-        // fall through to the address-balance gas-payment pruning hotfix instead); everywhere else
-        // it applies based on `early_exit_on_iffw`.
-        if should_short_circuit_insufficient_funds(&execution_params, protocol_config) {
-            temporary_store.ensure_active_inputs_mutated();
-            transaction_dependencies.remove(&TransactionDigest::genesis_marker());
-
-            let execution_error: Mode::Error =
-                ExecutionError::from_kind(ExecutionErrorKind::InsufficientFundsForWithdraw).into();
-            let status = ExecutionStatus::new_failure(execution_error.to_execution_failure());
-            let mut gas_meter = GasCharger::new(
-                transaction_digest,
-                PaymentKind::gasless(),
-                gas_status,
-                &mut temporary_store,
-                protocol_config,
-            );
-
-            let (inner, effects) = temporary_store.into_effects(
-                shared_object_refs,
-                &transaction_digest,
-                transaction_dependencies,
-                GasCostSummary::default(),
-                status,
-                &mut gas_meter,
-                *epoch_id,
-            );
-
-            return (
-                inner,
-                gas_meter.into_gas_status(),
-                effects,
-                vec![],
-                Err(execution_error),
-            );
+        // IFFW handling diverges between the v15+ pipeline and the legacy pipeline; the
+        // legacy pipeline also carries the mainnet AB-gas-smash hotfix prune.
+        if use_step_gas_charging(protocol_config.gas_model_version()) {
+            // New pipeline: IFFW is short-circuited unconditionally. `early_exit_on_iffw` is on
+            // at every protocol version that selects this pipeline (v126+), so there's no
+            // protocol gate to consult.
+            if head_error_is_insufficient_funds_for_withdraw(&execution_params) {
+                return respond_with_iffw_short_circuit::<Mode>(
+                    temporary_store,
+                    shared_object_refs,
+                    transaction_dependencies,
+                    transaction_digest,
+                    gas_status,
+                    protocol_config,
+                    *epoch_id,
+                );
+            }
+        } else {
+            // Legacy pipeline: protocol-gated IFFW short-circuit and AB-smash hotfix prune.
+            // Both are mainnet-replay concerns and live in `mod legacy`.
+            if legacy::should_short_circuit_insufficient_funds(&execution_params, protocol_config) {
+                return respond_with_iffw_short_circuit::<Mode>(
+                    temporary_store,
+                    shared_object_refs,
+                    transaction_dependencies,
+                    transaction_digest,
+                    gas_status,
+                    protocol_config,
+                    *epoch_id,
+                );
+            }
+            // On an IFFW abort, drop the address-balance gas payments (keeping real coins) so
+            // the pruned list flows into `payment_kind`/`compute_input_reservations` with no
+            // special handling. See `legacy::should_filter_address_balance_gas_smash`.
+            if legacy::should_filter_address_balance_gas_smash(&execution_params, protocol_config)
+                && gas_data.payment.len() > 1
+                && ParsedDigest::try_from(gas_data.payment[0].2).is_err()
+            {
+                gas_data
+                    .payment
+                    .retain(|entry| ParsedDigest::try_from(entry.2).is_err());
+            }
         }
 
         let sponsor = {
@@ -357,18 +339,6 @@ mod checked {
         };
         let gas_price = gas_status.gas_price();
         let rgp = gas_status.reference_gas_price();
-
-        // On an IFFW abort, drop the address-balance gas payments (keeping real coins) so the
-        // pruned list flows into `payment_kind`/`compute_input_reservations` with no special
-        // handling. See `should_filter_address_balance_gas_smash` for when this applies.
-        if should_filter_address_balance_gas_smash(&execution_params, protocol_config)
-            && gas_data.payment.len() > 1
-            && ParsedDigest::try_from(gas_data.payment[0].2).is_err()
-        {
-            gas_data
-                .payment
-                .retain(|entry| ParsedDigest::try_from(entry.2).is_err());
-        }
 
         let mut gas_charger = GasCharger::new(
             transaction_digest,
@@ -391,14 +361,16 @@ mod checked {
         );
         let tx_ctx = Rc::new(RefCell::new(tx_ctx));
 
-        let is_gasless = protocol_config.enable_gasless()
-            && is_gasless_transaction(&gas_data, &transaction_kind);
+        // `enable_gasless` has been on for every chain since protocol v119, well below
+        // anything this execution version handles (gas_model 13+ = protocol v123+), so we
+        // don't gate on the flag any more.
+        let is_gasless = is_gasless_transaction(&gas_data, &transaction_kind);
         let is_epoch_change = transaction_kind.is_end_of_epoch_tx();
 
         let input_reservations =
             compute_input_reservations(&transaction_kind, &gas_data, transaction_signer);
 
-        let (gas_cost_summary, execution_result, timings) = execute_transaction::<Mode>(
+        let (gas_cost_summary, execution_result, timings) = dispatch_execute_transaction::<Mode>(
             store,
             &mut temporary_store,
             transaction_kind,
@@ -561,7 +533,93 @@ mod checked {
         Ok(temporary_store.into_inner(BTreeMap::new()))
     }
 
+    /// Dispatches between the v15+ pipeline and the legacy `charge_gas` body based
+    /// on `gas_model_version`. The v15+ pipeline replaces the monolithic
+    /// `charge_gas` with explicit steps (`charge_input_objects` → `execute_ptb`
+    /// → `charge_storage` → `charge`) and changes six effects-visible behaviors
+    /// documented in the PR. The legacy body (< 15) preserves `origin/main`'s
+    /// exact behavior bit-for-bit so replay determinism holds for transactions
+    /// executed at older protocol versions.
     #[instrument(name = "tx_execute", level = "debug", skip_all)]
+    fn dispatch_execute_transaction<Mode: ExecutionMode>(
+        store: &dyn BackingStore,
+        temporary_store: &mut TemporaryStore<'_>,
+        transaction_kind: TransactionKind,
+        rewritten_inputs: Option<Vec<bool>>,
+        gas_charger: &mut GasCharger,
+        tx_ctx: Rc<RefCell<TxContext>>,
+        move_vm: &Arc<MoveRuntime>,
+        protocol_config: &ProtocolConfig,
+        metrics: Arc<ExecutionMetrics>,
+        enable_expensive_checks: bool,
+        execution_params: ExecutionOrEarlyError,
+        trace_builder_opt: &mut Option<MoveTraceBuilder>,
+        is_gasless: bool,
+        input_reservations: &BTreeMap<(SuiAddress, TypeTag), u64>,
+    ) -> (
+        GasCostSummary,
+        Result<Mode::ExecutionResults, Mode::Error>,
+        Vec<ExecutionTiming>,
+    ) {
+        if use_step_gas_charging(gas_charger.gas_model_version()) {
+            execute_transaction::<Mode>(
+                store,
+                temporary_store,
+                transaction_kind,
+                rewritten_inputs,
+                gas_charger,
+                tx_ctx,
+                move_vm,
+                protocol_config,
+                metrics,
+                enable_expensive_checks,
+                execution_params,
+                trace_builder_opt,
+                is_gasless,
+                input_reservations,
+            )
+        } else {
+            // TODO: remove all `legacy` code on the next execution version cut
+            legacy::execute_transaction::<Mode>(
+                store,
+                temporary_store,
+                transaction_kind,
+                rewritten_inputs,
+                gas_charger,
+                tx_ctx,
+                move_vm,
+                protocol_config,
+                metrics,
+                enable_expensive_checks,
+                execution_params,
+                trace_builder_opt,
+                is_gasless,
+                input_reservations,
+            )
+        }
+    }
+
+    /// Gas-charging pipeline for `gas_model_version >= 15`. Reads top-to-bottom
+    /// as explicit steps on the running `Result`. Each step that returns
+    /// `Result<(), ExecutionError>` is folded in via `and_then`; the chain
+    /// short-circuits on the first `Err`.
+    ///
+    ///   1. `charge_input_objects`    — charge `storage_read` for every input object.
+    ///   2. `execute_ptb`             — run the PTB; bucketize computation at the
+    ///                                  tail regardless of inner Ok/Err.
+    ///   3. `charge_storage`          — collect per-object storage cost and rebate,
+    ///                                  verify they fit in the remaining budget.
+    ///   4. `check_effects_limits`    — meter + written-objects checks. Always
+    ///                                  runs (so metrics fire on the err path too).
+    ///   5. `reset_writes` (on Err).  — rewind execution writes and recompute
+    ///                                  storage against the rewound state so the
+    ///                                  charges in step 6 match what's actually
+    ///                                  persisted.
+    ///   6. `charge`                  — deduct `net_gas_usage` from the gas coin /
+    ///                                  emit the address-balance accumulator event.
+    ///   7. `run_conservation_checks` — verify SUI is conserved; on failure
+    ///                                  rewind storage charges, re-charge, and
+    ///                                  update `cost_summary`.
     fn execute_transaction<Mode: ExecutionMode>(
         store: &dyn BackingStore,
         temporary_store: &mut TemporaryStore<'_>,
@@ -582,7 +640,6 @@ mod checked {
         Result<Mode::ExecutionResults, Mode::Error>,
         Vec<ExecutionTiming>,
     ) {
-        // At this point no charges have been applied yet
         debug_assert!(
             gas_charger.no_charges(),
             "No gas charges must be applied yet"
@@ -591,176 +648,609 @@ mod checked {
         let is_genesis_tx = matches!(transaction_kind, TransactionKind::Genesis(_));
         let advance_epoch_gas_summary = transaction_kind.get_advance_epoch_tx_gas_summary();
         let digest = tx_ctx.borrow().digest();
-        let withdrawal_reservations =
-            if is_gasless && protocol_config.gasless_verify_remaining_balance() {
-                gasless_withdrawal_reservations(&transaction_kind, &tx_ctx.borrow())
-            } else {
-                None
-            };
-
-        // We must charge object read here during transaction execution, because if this fails
-        // we must still ensure an effect is committed and all objects versions incremented
-        let result = gas_charger.charge_input_objects(temporary_store);
-
-        let result: ResultWithTimings<Mode::ExecutionResults, Mode::Error> =
-            result.map_err(|e| (e.into(), vec![])).and_then(
-                |()| -> ResultWithTimings<Mode::ExecutionResults, Mode::Error> {
-                    let mut execution_result: ResultWithTimings<
-                        Mode::ExecutionResults,
-                        Mode::Error,
-                    > = match execution_params.into_early_errors() {
-                        Some(early_execution_errors) => {
-                            Err((Mode::Error::from_kind(early_execution_errors.head), vec![]))
-                        }
-                        None => execution_loop::<Mode>(
-                            store,
-                            temporary_store,
-                            transaction_kind,
-                            rewritten_inputs,
-                            tx_ctx,
-                            move_vm,
-                            gas_charger,
-                            protocol_config,
-                            metrics.clone(),
-                            trace_builder_opt,
-                        ),
-                    };
-
-                    let meter_check = check_meter_limit::<Mode>(
-                        temporary_store,
-                        gas_charger,
-                        protocol_config,
-                        metrics.clone(),
-                    );
-                    if let Err(e) = meter_check {
-                        execution_result = Err((e, vec![]));
-                    }
-
-                    if execution_result.is_ok() {
-                        let gas_check = check_written_objects_limit::<Mode>(
-                            temporary_store,
-                            gas_charger,
-                            protocol_config,
-                            metrics,
-                        );
-                        if let Err(e) = gas_check {
-                            execution_result = Err((e, vec![]));
-                        }
-                    }
-
-                    execution_result
-                },
-            );
-
-        let (mut result, timings) = match result {
-            Ok((r, t)) => (Ok(r), t),
-            Err((e, t)) => (Err(e), t),
+        // `gasless_verify_remaining_balance` is on at every protocol version this pipeline
+        // ever runs at (v127+), so we don't gate on the flag.
+        let withdrawal_reservations = if is_gasless {
+            gasless_withdrawal_reservations(&transaction_kind, &tx_ctx.borrow())
+        } else {
+            None
         };
-        if is_gasless
-            && result.is_ok()
-            && let Err(msg) = temporary_store
-                .check_gasless_execution_requirements(withdrawal_reservations.as_ref())
-        {
-            result = Err(Mode::Error::new_with_source(
-                ExecutionErrorKind::InsufficientGas,
-                msg,
-            ));
+
+        let mut timings: Vec<ExecutionTiming> = vec![];
+
+        // Steps 1–3: charge inputs → execute PTB (with computation rounding at
+        // its tail) → charge storage. Each step is Ok-only via `and_then`; any
+        // earlier Err short-circuits the chain.
+        let result = gas_charger
+            .charge_input_objects(temporary_store)
+            .map_err(Into::into)
+            .and_then(|()| {
+                execute_ptb::<Mode>(
+                    store,
+                    temporary_store,
+                    transaction_kind,
+                    rewritten_inputs,
+                    tx_ctx,
+                    move_vm,
+                    gas_charger,
+                    protocol_config,
+                    metrics.clone(),
+                    trace_builder_opt,
+                    execution_params,
+                    &mut timings,
+                )
+            })
+            .and_then(|v| {
+                gas_charger
+                    .charge_storage(temporary_store, withdrawal_reservations.as_ref())
+                    .map_err(Into::into)
+                    .map(|_| v)
+            });
+
+        // Step 4: effects-limit checks. Always run (so their metrics fire on the err
+        // path too); their errors stick only if `result` was previously Ok.
+        let checks =
+            check_effects_limits::<Mode>(temporary_store, gas_charger, protocol_config, metrics);
+        let result = result.and_then(|v| checks.map(|_| v));
+
+        if result.is_err() {
+            // on error all writes (changes) are dropped and the state goes back
+            // to the beginning (after transaction loads).
+            // Effectively we are canceling all side effects of the transaction
+            reset_writes(
+                gas_charger,
+                temporary_store,
+                withdrawal_reservations.as_ref(),
+            );
         }
 
-        let cost_summary = gas_charger.charge_gas(temporary_store, protocol_config, &mut result);
-        // For advance epoch transaction, we need to provide epoch rewards and rebates as extra
-        // information provided to check_sui_conserved, because we mint rewards, and burn
-        // the rebates. We also need to pass in the unmetered_storage_rebate because storage
-        // rebate is not reflected in the storage_rebate of gas summary. This is a bit confusing.
-        // We could probably clean up the code a bit.
-        // Put all the storage rebate accumulated in the system transaction
-        // to the 0x5 object so that it's not lost.
+        let mut cost_summary = gas_charger.charge(temporary_store, &result);
+
         temporary_store.conserve_unmetered_storage_rebate(gas_charger.unmetered_storage_rebate());
 
-        if let Err(e) = run_conservation_checks::<Mode>(
+        // Conservation invariant. `reset_writes` above normally aligns
+        // `per_object_storage` with what's actually persisted, so conservation
+        // passes naturally — but if it doesn't (a real invariant failure),
+        // `run_conservation_checks` rewinds the storage charges, re-charges,
+        // and updates `cost_summary` so the user-visible summary matches the
+        // gas coin's actual balance. It only returns Err in cases
+        // we'd otherwise have to panic on.
+        // FIXME: we cannot fail the transaction if this is an epoch change transaction.
+        let result = run_conservation_checks::<Mode>(
             temporary_store,
             gas_charger,
             digest,
             move_vm,
-            protocol_config,
             enable_expensive_checks,
-            &cost_summary,
+            &mut cost_summary,
             is_genesis_tx,
             advance_epoch_gas_summary,
+            withdrawal_reservations.as_ref(),
             input_reservations,
-        ) {
-            // FIXME: we cannot fail the transaction if this is an epoch change transaction.
-            result = Err(e);
-        }
+        )
+        .and(result);
 
         (cost_summary, result, timings)
     }
 
+    /// Execute the programmable transaction (or surface an early error), then bucketize
+    /// computation gas at the tail via `round_computation`. Timings from `execution_loop`
+    /// are written into `timings_out` regardless of inner Ok/Err.
+    ///
+    /// Called from inside the v15+ pipeline's `and_then` chain, so this only runs
+    /// after `charge_input_objects` succeeded — meaning input objects have been
+    /// charged and computation gas (if any accumulated) is ready to be bucketized.
+    fn execute_ptb<Mode: ExecutionMode>(
+        store: &dyn BackingStore,
+        temporary_store: &mut TemporaryStore<'_>,
+        transaction_kind: TransactionKind,
+        rewritten_inputs: Option<Vec<bool>>,
+        tx_ctx: Rc<RefCell<TxContext>>,
+        move_vm: &Arc<MoveRuntime>,
+        gas_charger: &mut GasCharger,
+        protocol_config: &ProtocolConfig,
+        metrics: Arc<ExecutionMetrics>,
+        trace_builder_opt: &mut Option<MoveTraceBuilder>,
+        execution_params: ExecutionOrEarlyError,
+        timings_out: &mut Vec<ExecutionTiming>,
+    ) -> Result<Mode::ExecutionResults, Mode::Error> {
+        let r = match execution_params.into_early_errors() {
+            Some(early_execution_errors) => Err((
+                ExecutionError::new(early_execution_errors.head, None).into(),
+                vec![],
+            )),
+            None => execution_loop::<Mode>(
+                store,
+                temporary_store,
+                transaction_kind,
+                rewritten_inputs,
+                tx_ctx,
+                move_vm,
+                gas_charger,
+                protocol_config,
+                metrics,
+                trace_builder_opt,
+            ),
+        };
+        let result = match r {
+            Ok((v, t)) => {
+                *timings_out = t;
+                Ok(v)
+            }
+            Err((e, t)) => {
+                *timings_out = t;
+                Err(e)
+            }
+        };
+        gas_charger.round_computation(result)
+    }
+
+    /// Err-path handler for the v15+ pipeline. Rewinds to a state consistent
+    /// with "only the input objects were touched": drops execution writes,
+    /// re-smashes gas, re-touches mutable inputs, then recomputes storage
+    /// charges against the rewound store. After this returns, the cost
+    /// summary reports what is actually persisted — the storage charges
+    /// match the input-only mutations (including rebates owed back from
+    /// previously-stored objects), not the writes execution attempted.
+    ///
+    /// If even input-only storage doesn't fit the remaining budget, falls
+    /// back to "computation = full budget, storage = rebates from deleted
+    /// inputs only."
+    fn reset_writes(
+        gas_charger: &mut GasCharger,
+        temporary_store: &mut TemporaryStore<'_>,
+        withdrawal_reservations: Option<&BTreeMap<(SuiAddress, TypeTag), u64>>,
+    ) {
+        gas_charger.reset(temporary_store);
+        if gas_charger
+            .charge_storage(temporary_store, withdrawal_reservations)
+            .is_ok()
+        {
+            return;
+        }
+        gas_charger.reset(temporary_store);
+        gas_charger.set_computation_to_budget();
+        temporary_store.ensure_active_inputs_mutated();
+        temporary_store.collect_rebate(gas_charger);
+    }
+
+    /// Conservation-recovery-only reset. Unlike `reset_writes`, this one clears the
+    /// accumulated storage charges and retries `charge_storage` for input-only
+    /// storage; on still-failure it sets computation to the full budget. This is the
+    /// classic pre-v15 reset semantics, used here only to give the conservation
+    /// invariant a path to balance the books before we'd otherwise have to panic.
+    fn reset_for_conservation_recovery(
+        gas_charger: &mut GasCharger,
+        temporary_store: &mut TemporaryStore<'_>,
+        withdrawal_reservations: Option<&BTreeMap<(SuiAddress, TypeTag), u64>>,
+    ) {
+        gas_charger.reset(temporary_store);
+        if gas_charger
+            .charge_storage(temporary_store, withdrawal_reservations)
+            .is_ok()
+        {
+            return;
+        }
+        gas_charger.reset(temporary_store);
+        gas_charger.set_computation_to_budget();
+    }
+
+    /// Run the meter and written-objects effects-limit checks. Both are invoked
+    /// unconditionally so their metrics fire even when the transaction is already
+    /// failing; the outcomes are then combined with `Result::and` (`meter` first,
+    /// so a meter error wins over a written-objects error). The caller folds the
+    /// returned `Result<(), _>` into the running transaction result.
+    fn check_effects_limits<Mode: ExecutionMode>(
+        temporary_store: &mut TemporaryStore<'_>,
+        gas_charger: &mut GasCharger,
+        protocol_config: &ProtocolConfig,
+        metrics: Arc<ExecutionMetrics>,
+    ) -> Result<(), Mode::Error> {
+        let meter = check_meter_limit::<Mode>(
+            temporary_store,
+            gas_charger,
+            protocol_config,
+            metrics.clone(),
+        );
+        let written = check_written_objects_limit::<Mode>(
+            temporary_store,
+            gas_charger,
+            protocol_config,
+            metrics,
+        );
+        meter.and(written)
+    }
+
+    /// v15+ pipeline's conservation check. On failure, runs the conservation-recovery
+    /// helper (drop writes + clear storage charges + retry input-only storage or fall
+    /// back to budget) and re-charges, then re-checks conservation against the
+    /// *recovered* `cost_summary`. Panics if conservation still fails after recovery.
+    ///
+    /// This is the **only** code path under the v15+ pipeline allowed to recompute
+    /// charges after they were set. Conservation is a system invariant: if SUI
+    /// doesn't balance, we can't surface that as a normal err — we must either find
+    /// a charge state that balances the books or panic.
     #[instrument(name = "run_conservation_checks", level = "debug", skip_all)]
     fn run_conservation_checks<Mode: ExecutionMode>(
         temporary_store: &mut TemporaryStore<'_>,
         gas_charger: &mut GasCharger,
         tx_digest: TransactionDigest,
         move_vm: &Arc<MoveRuntime>,
-        protocol_config: &ProtocolConfig,
         enable_expensive_checks: bool,
-        cost_summary: &GasCostSummary,
+        cost_summary: &mut GasCostSummary,
         is_genesis_tx: bool,
         advance_epoch_gas_summary: Option<(u64, u64)>,
+        withdrawal_reservations: Option<&BTreeMap<(SuiAddress, TypeTag), u64>>,
         input_reservations: &BTreeMap<(SuiAddress, TypeTag), u64>,
     ) -> Result<(), Mode::Error> {
-        let simple_conservation_checks = protocol_config.simple_conservation_checks();
-        let mut result: Result<(), Mode::Error> = Ok(());
-        if !is_genesis_tx && !Mode::skip_conservation_checks() {
-            let run_checks = |store: &TemporaryStore<'_>| -> Result<(), ExecutionError> {
-                store
-                    .check_sui_conserved(simple_conservation_checks, cost_summary)
-                    .and_then(|()| {
-                        if enable_expensive_checks {
-                            let mut layout_resolver = TypeLayoutResolver::new(
-                                move_vm,
-                                store.protocol_config(),
-                                Box::new(store),
-                            );
-                            store.check_sui_conserved_expensive(
-                                cost_summary,
-                                advance_epoch_gas_summary,
-                                &mut layout_resolver,
-                            )
-                        } else {
-                            Ok(())
-                        }
-                    })
-                    .and_then(|()| {
-                        store.check_address_balance_changes(
-                            store.protocol_config(),
-                            input_reservations,
-                        )
-                    })
-            };
+        if is_genesis_tx || Mode::skip_conservation_checks() {
+            return Ok(());
+        }
 
-            if let Err(conservation_err) = run_checks(temporary_store) {
-                // conservation violated. try to avoid panic by dumping all writes, charging for gas,
-                // re-checking conservation, and surfacing an aborted transaction with an invariant
-                // violation if all of that works.
-                result = Err(conservation_err.into());
-                gas_charger.reset(temporary_store);
-                gas_charger.charge_gas(temporary_store, protocol_config, &mut result);
-                if let Err(recovery_err) = run_checks(temporary_store) {
-                    // if we still fail, it's a problem with gas charging that happens even in the
-                    // "aborted" case — no other option but panic. We will create or destroy SUI
-                    // otherwise (or admit an unauthorized accumulator Split).
-                    panic!(
-                        "SUI conservation fail in tx block {}: {}\nGas status is {}\nTx was ",
-                        tx_digest,
-                        recovery_err,
-                        gas_charger.summary()
-                    )
-                }
+        // `simple_conservation_checks` has been on for every chain since protocol v113,
+        // well below anything this pipeline runs at, so we pass `true` directly.
+        if let Err(conservation_err) = check_conservation(
+            temporary_store,
+            move_vm,
+            enable_expensive_checks,
+            cost_summary,
+            advance_epoch_gas_summary,
+            input_reservations,
+        ) {
+            // Conservation safety net for the v15+ pipeline. `reset_writes`
+            // should already have aligned `per_object_storage` with the actually-
+            // persisted state, so reaching this branch usually means a real
+            // invariant violation. The recovery rewinds storage charges to match
+            // the actual writes and re-charges, then we hand the new cost_summary
+            // back to the caller so the user-visible summary stays consistent
+            // with the gas coin's actual balance. If the rewound state still
+            // doesn't conserve, that's a real invariant violation → panic.
+            let recovery_result: Result<(), Mode::Error> = Err(conservation_err.into());
+            reset_for_conservation_recovery(gas_charger, temporary_store, withdrawal_reservations);
+            let recovery_cost = gas_charger.charge(temporary_store, &recovery_result);
+
+            if let Err(recovery_err) = check_conservation(
+                temporary_store,
+                move_vm,
+                enable_expensive_checks,
+                &recovery_cost,
+                advance_epoch_gas_summary,
+                input_reservations,
+            ) {
+                panic!(
+                    "SUI conservation fail in tx block {}: {}\nGas status is {}\nTx was ",
+                    tx_digest,
+                    recovery_err,
+                    gas_charger.summary()
+                )
             }
-        } // else, we're in the genesis transaction which mints the SUI supply, and hence does not satisfy SUI conservation, or
-        // we're in the non-production dev inspect mode which allows us to violate conservation
-        result
+
+            // Recovery succeeded: overwrite the caller's cost_summary so it
+            // matches the gas coin's post-recovery state. Return Ok so the
+            // original transaction error (e.g. InsufficientGas) stays as the
+            // user-visible result.
+            *cost_summary = recovery_cost;
+        }
+
+        Ok(())
+    }
+
+    /// Run SUI conservation against `cost_summary`: the cheap check always,
+    /// the expensive check if requested, and the address-balance check. Returns
+    /// the first failure; otherwise `Ok(())`.
+    fn check_conservation(
+        temporary_store: &mut TemporaryStore<'_>,
+        move_vm: &Arc<MoveRuntime>,
+        enable_expensive_checks: bool,
+        cost_summary: &GasCostSummary,
+        advance_epoch_gas_summary: Option<(u64, u64)>,
+        input_reservations: &BTreeMap<(SuiAddress, TypeTag), u64>,
+    ) -> Result<(), ExecutionError> {
+        // `simple_conservation_checks` has been on for every chain since v113;
+        // this new-pipeline `check_conservation` only runs at v127+ so the bool
+        // is hardcoded here instead of plumbed through.
+        temporary_store.check_sui_conserved(true, cost_summary)?;
+        if enable_expensive_checks {
+            let mut layout_resolver = TypeLayoutResolver::new(
+                move_vm,
+                temporary_store.protocol_config(),
+                Box::new(&*temporary_store),
+            );
+            temporary_store.check_sui_conserved_expensive(
+                cost_summary,
+                advance_epoch_gas_summary,
+                &mut layout_resolver,
+            )?;
+        }
+        temporary_store
+            .check_address_balance_changes(temporary_store.protocol_config(), input_reservations)?;
+        Ok(())
+    }
+
+    /// Pre-refactor gas-charging entry point — kept here for replay determinism on
+    /// `gas_model_version < 15`. Verbatim copy of the body that lived directly at
+    /// `mod checked`-level before the refactor (with `charge_gas` calls renamed to
+    /// `legacy_charge_gas` to match `gas_charger`'s `mod legacy`). Will be removed when
+    /// execution_version bumps past 4.
+    mod legacy {
+        use super::*;
+
+        // MAGIC CONSTANTS -- these are all mainnet-only hardcoded constants and should not be
+        // changed (but can be removed in future execution cuts).
+
+        /// Mainnet recovery point: the fix replays for transactions at/above this accumulator root
+        /// version and keeps the old behavior below it. A compiled constant (not a protocol flag)
+        /// because it had to take effect mid-epoch during recovery, when the network can't reconfigure.
+        pub(super) const ADDRESS_BALANCE_SMASH_FIX_MIN_ACCUMULATOR_VERSION: SequenceNumber =
+            SequenceNumber::from_u64(692949576);
+
+        /// Mainnet settlement version at/above which an `InsufficientFundsForWithdraw` transaction
+        /// short-circuits execution entirely (zero-gas effects, mutable-input version bumps only),
+        /// superseding the address-balance gas-payment pruning hotfix. A compiled constant, not a
+        /// protocol flag, because it must take effect mid-epoch during recovery when the network
+        /// cannot reconfigure. Only consulted when an accumulator version is assigned (mainnet
+        /// committed execution); everywhere else the short-circuit is protocol gated (see
+        /// `should_short_circuit_insufficient_funds`).
+        ///
+        /// Value is the mainnet accumulator root version where the new binary was activated on the network.
+        pub(super) const ADDRESS_BALANCE_SMASH_SHORT_CIRCUIT_MIN_ACCUMULATOR_VERSION:
+            SequenceNumber = SequenceNumber::from_u64(693531074);
+
+        /// Whether to prune the address-balance leg of gas smashing for an IFFW transaction. This is
+        /// the mainnet-only accumulator backfill that replays the pre-flag incident hotfix below the
+        /// short-circuit rollout point; once `early_exit_on_iffw` is set the short-circuit handles IFFW
+        /// upstream, so reaching here implies the flag is off (asserted below).
+        pub(super) fn should_filter_address_balance_gas_smash(
+            execution_params: &ExecutionOrEarlyError,
+            protocol_config: &ProtocolConfig,
+        ) -> bool {
+            if !head_error_is_insufficient_funds_for_withdraw(execution_params) {
+                return false;
+            }
+            debug_assert!(
+                !protocol_config.early_exit_on_iffw(),
+                "Should not reach gas smashing filtering address balances if IFFW early exit is enabled"
+            );
+            // In test/debug builds, always apply the fix unconditionally to match the behaviour of
+            // the 1.72 mainnet release (where it was deployed as an ungated hotfix).
+            in_test_configuration()
+                || protocol_config.early_exit_on_iffw()
+                || execution_params
+                    .accumulator_version()
+                    .is_some_and(|v| v >= ADDRESS_BALANCE_SMASH_FIX_MIN_ACCUMULATOR_VERSION)
+        }
+
+        /// Whether to short-circuit an IFFW transaction. When an accumulator version is assigned
+        /// (mainnet committed execution) it gates on the settlement-version rollout point; otherwise
+        /// (every other chain and non-committed paths, where no accumulator version is assigned) the
+        /// short-circuit applies based on `early_exit_on_iffw`.
+        pub(super) fn should_short_circuit_insufficient_funds(
+            execution_params: &ExecutionOrEarlyError,
+            protocol_config: &ProtocolConfig,
+        ) -> bool {
+            // If no IFWWs, then does not apply
+            if !execution_params.early_errors().is_some_and(|errors| {
+                errors
+                    .iter()
+                    .any(|e| matches!(e, ExecutionErrorKind::InsufficientFundsForWithdraw))
+            }) {
+                return false;
+            }
+
+            // In test/debug builds, always short-circuit unconditionally to match the behaviour of
+            // the 1.72 mainnet release (where it was deployed as an ungated hotfix).
+            if in_test_configuration() {
+                return true;
+            }
+
+            // otherwise gate by accumulator version (if present) or protocol flag
+            protocol_config.early_exit_on_iffw()
+                || execution_params.accumulator_version().is_some_and(|v| {
+                    v >= ADDRESS_BALANCE_SMASH_SHORT_CIRCUIT_MIN_ACCUMULATOR_VERSION
+                })
+        }
+
+        #[instrument(name = "tx_execute_legacy", level = "debug", skip_all)]
+        pub(super) fn execute_transaction<Mode: ExecutionMode>(
+            store: &dyn BackingStore,
+            temporary_store: &mut TemporaryStore<'_>,
+            transaction_kind: TransactionKind,
+            rewritten_inputs: Option<Vec<bool>>,
+            gas_charger: &mut GasCharger,
+            tx_ctx: Rc<RefCell<TxContext>>,
+            move_vm: &Arc<MoveRuntime>,
+            protocol_config: &ProtocolConfig,
+            metrics: Arc<ExecutionMetrics>,
+            enable_expensive_checks: bool,
+            execution_params: ExecutionOrEarlyError,
+            trace_builder_opt: &mut Option<MoveTraceBuilder>,
+            is_gasless: bool,
+            input_reservations: &BTreeMap<(SuiAddress, TypeTag), u64>,
+        ) -> (
+            GasCostSummary,
+            Result<Mode::ExecutionResults, Mode::Error>,
+            Vec<ExecutionTiming>,
+        ) {
+            // At this point no charges have been applied yet
+            debug_assert!(
+                gas_charger.no_charges(),
+                "No gas charges must be applied yet"
+            );
+
+            let is_genesis_tx = matches!(transaction_kind, TransactionKind::Genesis(_));
+            let advance_epoch_gas_summary = transaction_kind.get_advance_epoch_tx_gas_summary();
+            let digest = tx_ctx.borrow().digest();
+            let withdrawal_reservations =
+                if is_gasless && protocol_config.gasless_verify_remaining_balance() {
+                    gasless_withdrawal_reservations(&transaction_kind, &tx_ctx.borrow())
+                } else {
+                    None
+                };
+
+            // We must charge object read here during transaction execution, because if this fails
+            // we must still ensure an effect is committed and all objects versions incremented
+            let result = gas_charger.charge_input_objects_legacy(temporary_store);
+
+            let result: ResultWithTimings<Mode::ExecutionResults, Mode::Error> =
+                result.map_err(|e| (e.into(), vec![])).and_then(
+                    |()| -> ResultWithTimings<Mode::ExecutionResults, Mode::Error> {
+                        let mut execution_result: ResultWithTimings<
+                            Mode::ExecutionResults,
+                            Mode::Error,
+                        > = match execution_params.into_early_errors() {
+                            Some(early_execution_errors) => {
+                                Err((Mode::Error::from_kind(early_execution_errors.head), vec![]))
+                            }
+                            None => execution_loop::<Mode>(
+                                store,
+                                temporary_store,
+                                transaction_kind,
+                                rewritten_inputs,
+                                tx_ctx,
+                                move_vm,
+                                gas_charger,
+                                protocol_config,
+                                metrics.clone(),
+                                trace_builder_opt,
+                            ),
+                        };
+
+                        let meter_check = check_meter_limit::<Mode>(
+                            temporary_store,
+                            gas_charger,
+                            protocol_config,
+                            metrics.clone(),
+                        );
+                        if let Err(e) = meter_check {
+                            execution_result = Err((e, vec![]));
+                        }
+
+                        if execution_result.is_ok() {
+                            let gas_check = check_written_objects_limit::<Mode>(
+                                temporary_store,
+                                gas_charger,
+                                protocol_config,
+                                metrics,
+                            );
+                            if let Err(e) = gas_check {
+                                execution_result = Err((e, vec![]));
+                            }
+                        }
+
+                        execution_result
+                    },
+                );
+
+            let (mut result, timings) = match result {
+                Ok((r, t)) => (Ok(r), t),
+                Err((e, t)) => (Err(e), t),
+            };
+            if is_gasless
+                && result.is_ok()
+                && let Err(msg) = temporary_store
+                    .check_gasless_execution_requirements(withdrawal_reservations.as_ref())
+            {
+                result = Err(Mode::Error::new_with_source(
+                    ExecutionErrorKind::InsufficientGas,
+                    msg,
+                ));
+            }
+
+            let cost_summary = gas_charger.legacy_charge_gas(temporary_store, &mut result);
+            // For advance epoch transaction, we need to provide epoch rewards and rebates as extra
+            // information provided to check_sui_conserved, because we mint rewards, and burn
+            // the rebates. We also need to pass in the unmetered_storage_rebate because storage
+            // rebate is not reflected in the storage_rebate of gas summary. This is a bit confusing.
+            // We could probably clean up the code a bit.
+            // Put all the storage rebate accumulated in the system transaction
+            // to the 0x5 object so that it's not lost.
+            temporary_store
+                .conserve_unmetered_storage_rebate(gas_charger.unmetered_storage_rebate());
+
+            if let Err(e) = run_conservation_checks::<Mode>(
+                temporary_store,
+                gas_charger,
+                digest,
+                move_vm,
+                protocol_config.simple_conservation_checks(),
+                enable_expensive_checks,
+                &cost_summary,
+                is_genesis_tx,
+                advance_epoch_gas_summary,
+                input_reservations,
+            ) {
+                // FIXME: we cannot fail the transaction if this is an epoch change transaction.
+                result = Err(e);
+            }
+
+            (cost_summary, result, timings)
+        }
+
+        #[instrument(name = "run_conservation_checks", level = "debug", skip_all)]
+        fn run_conservation_checks<Mode: ExecutionMode>(
+            temporary_store: &mut TemporaryStore<'_>,
+            gas_charger: &mut GasCharger,
+            tx_digest: TransactionDigest,
+            move_vm: &Arc<MoveRuntime>,
+            simple_conservation_checks: bool,
+            enable_expensive_checks: bool,
+            cost_summary: &GasCostSummary,
+            is_genesis_tx: bool,
+            advance_epoch_gas_summary: Option<(u64, u64)>,
+            input_reservations: &BTreeMap<(SuiAddress, TypeTag), u64>,
+        ) -> Result<(), Mode::Error> {
+            let mut result: Result<(), Mode::Error> = Ok(());
+            if !is_genesis_tx && !Mode::skip_conservation_checks() {
+                let run_checks = |store: &TemporaryStore<'_>| -> Result<(), ExecutionError> {
+                    store
+                        .check_sui_conserved(simple_conservation_checks, cost_summary)
+                        .and_then(|()| {
+                            if enable_expensive_checks {
+                                let mut layout_resolver = TypeLayoutResolver::new(
+                                    move_vm,
+                                    store.protocol_config(),
+                                    Box::new(store),
+                                );
+                                store.check_sui_conserved_expensive(
+                                    cost_summary,
+                                    advance_epoch_gas_summary,
+                                    &mut layout_resolver,
+                                )
+                            } else {
+                                Ok(())
+                            }
+                        })
+                        .and_then(|()| {
+                            store.check_address_balance_changes(
+                                store.protocol_config(),
+                                input_reservations,
+                            )
+                        })
+                };
+
+                if let Err(conservation_err) = run_checks(temporary_store) {
+                    // conservation violated. try to avoid panic by dumping all writes, charging for gas,
+                    // re-checking conservation, and surfacing an aborted transaction with an invariant
+                    // violation if all of that works.
+                    result = Err(conservation_err.into());
+                    gas_charger.reset(temporary_store);
+                    gas_charger.legacy_charge_gas(temporary_store, &mut result);
+                    if let Err(recovery_err) = run_checks(temporary_store) {
+                        // if we still fail, it's a problem with gas charging that happens even in the
+                        // "aborted" case — no other option but panic. We will create or destroy SUI
+                        // otherwise (or admit an unauthorized accumulator Split).
+                        panic!(
+                            "SUI conservation fail in tx block {}: {}\nGas status is {}\nTx was ",
+                            tx_digest,
+                            recovery_err,
+                            gas_charger.summary()
+                        )
+                    }
+                }
+            } // else, we're in the genesis transaction which mints the SUI supply, and hence does not satisfy SUI conservation, or
+            // we're in the non-production dev inspect mode which allows us to violate conservation
+            result
+        }
     }
 
     #[instrument(name = "check_meter_limit", level = "debug", skip_all)]
@@ -1830,7 +2320,7 @@ mod checked {
 
     #[cfg(test)]
     mod address_balance_smash_gate_tests {
-        use super::{
+        use super::legacy::{
             ADDRESS_BALANCE_SMASH_FIX_MIN_ACCUMULATOR_VERSION,
             should_filter_address_balance_gas_smash,
         };
@@ -1913,7 +2403,7 @@ mod checked {
 
     #[cfg(test)]
     mod address_balance_smash_short_circuit_tests {
-        use super::{
+        use super::legacy::{
             ADDRESS_BALANCE_SMASH_SHORT_CIRCUIT_MIN_ACCUMULATOR_VERSION,
             should_short_circuit_insufficient_funds,
         };
