@@ -23,8 +23,8 @@ use serde::Deserialize;
 use serde::Serialize;
 use sui_indexer_alt_reader::kv_loader::KvLoader;
 use sui_indexer_alt_reader::kv_loader::TransactionContents as NativeTransactionContents;
-use sui_indexer_alt_reader::ledger_grpc_reader::LedgerGrpcReader;
-use sui_indexer_alt_reader::ledger_grpc_reader::StreamPage;
+use sui_indexer_alt_reader::alpha_ledger_grpc_reader::AlphaLedgerGrpcReader;
+use sui_indexer_alt_reader::alpha_ledger_grpc_reader::StreamPage;
 use sui_indexer_alt_reader::pg_reader::PgReader;
 use sui_indexer_alt_reader::tx_digests::TxDigestKey;
 use sui_pg_db::query::Query;
@@ -348,10 +348,11 @@ impl Transaction {
         page: Page<CTransaction>,
         filter: TransactionFilter,
     ) -> Result<TransactionConnection, RpcError> {
-        // Serve non-`kind` transaction pagination from the roaring-bitmap index when a ledger gRPC
-        // reader is present in the context. `kind` has no bitmap dimension and stays on Postgres.
+        // Serve non-`kind` transaction pagination from the roaring-bitmap index when the v2alpha
+        // ledger gRPC reader is present in the context (operator opted into experimental query
+        // APIs). `kind` has no bitmap dimension and stays on Postgres.
         if filter.kind.is_none() {
-            if let Some(reader) = ctx.data_opt::<LedgerGrpcReader>() {
+            if let Some(reader) = ctx.data_opt::<AlphaLedgerGrpcReader>() {
                 return Self::paginate_bitmap(reader, scope, page, filter).await;
             }
         }
@@ -408,7 +409,7 @@ impl Transaction {
     /// Serve transaction pagination by streaming the roaring-bitmap index. Returns pages that may
     /// be partially filled, with valid cursors if there are more pages to paginate through.
     async fn paginate_bitmap(
-        reader: &LedgerGrpcReader,
+        reader: &AlphaLedgerGrpcReader,
         scope: Scope,
         page: Page<CTransaction>,
         filter: TransactionFilter,
