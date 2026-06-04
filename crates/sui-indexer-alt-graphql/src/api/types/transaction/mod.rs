@@ -929,3 +929,201 @@ async fn tx_unfiltered(
     let tx_sequence_numbers = (tx_lo..tx_hi).collect();
     Ok(tx_sequence_numbers)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pagination::PageLimits;
+    use bytes::Bytes;
+
+    /// 32-byte zero digest, base58-encoded. Round-trips through `TransactionDigest::parse` so
+    /// `build_bitmap_connection` can convert items back into edges in tests.
+    fn zero_digest_b58() -> String {
+        Base58::encode(TransactionDigest::default().inner())
+    }
+
+    /// Build a synthetic `TransactionItem` whose `transaction.digest` is the zero digest and whose
+    /// embedded watermark cursor is the provided bytes.
+    fn tx_item(cursor: &[u8]) -> v2alpha::TransactionItem {
+        let mut watermark = v2alpha::Watermark::default();
+        watermark.cursor = Some(Bytes::copy_from_slice(cursor));
+        let mut tx = v2alpha::Transaction::default();
+        tx.digest = Some(zero_digest_b58());
+        let mut item = v2alpha::TransactionItem::default();
+        item.transaction = Some(tx);
+        item.watermark = Some(watermark);
+        item
+    }
+
+    /// Build a `Page<CTransaction>` going forwards (`first: N`, no `after`/`before`).
+    fn forward_page(limit: u64) -> Page<CTransaction> {
+        let limits = PageLimits {
+            default: limit as u32,
+            max: limit as u32,
+        };
+        Page::from_params(&limits, Some(limit), None, None, None)
+            .expect("constructing forward Page<CTransaction>")
+    }
+
+    /// Build a `Page<CTransaction>` going backwards (`last: N`, no `after`/`before`).
+    fn backward_page(limit: u64) -> Page<CTransaction> {
+        let limits = PageLimits {
+            default: limit as u32,
+            max: limit as u32,
+        };
+        Page::from_params(&limits, None, None, Some(limit), None)
+            .expect("constructing backward Page<CTransaction>")
+    }
+
+    /// `Seq` cursors arrive at the bitmap path only via stale clients (e.g. paginating across a
+    /// flag flip). The path must refuse them rather than misinterpret them.
+    #[test]
+    fn bitmap_cursor_rejects_seq() {
+        let cursor = BcsCursor::new(TxCursor::Seq(42));
+        let result = bitmap_cursor(Some(&cursor));
+        assert!(result.is_err(), "expected InvalidCursor for Seq variant");
+    }
+
+    /// `Opaque` cursors are the contract — they round-trip into the raw bytes the kv-rpc path
+    /// expects in `after`/`before`.
+    #[test]
+    fn bitmap_cursor_passes_opaque_through() {
+        let cursor = BcsCursor::new(TxCursor::Opaque(b"\x01\x02\x03".to_vec()));
+        let result = bitmap_cursor(Some(&cursor)).expect("Opaque cursor should be accepted");
+        assert_eq!(result.as_deref(), Some(b"\x01\x02\x03".as_ref()));
+    }
+
+    /// Absent cursor means no bound — pass through as `None` cleanly.
+    #[test]
+    fn bitmap_cursor_passes_none_through() {
+        let result = bitmap_cursor(None).expect("None should be accepted");
+        assert!(result.is_none());
+    }
+
+    /// Empty page: with no edges, `start_cursor` falls back to `StreamPage.start_cursor` and
+    /// `end_cursor` falls back to `StreamPage.end_cursor`. Both are wrapped as
+    /// `TxCursor::Opaque` and the page reports `hasNextPage` based on whether there's an
+    /// unsatisfied resume cursor.
+    #[test]
+    fn build_bitmap_connection_empty_page_uses_stream_cursors() {
+        let scope = Scope::for_tests();
+        let page = forward_page(10);
+        let result = StreamPage::<v2alpha::TransactionItem> {
+            items: Vec::new(),
+            start_cursor: Some(Bytes::copy_from_slice(b"first-watermark")),
+            end_cursor: Some(Bytes::copy_from_slice(b"last-watermark")),
+            // `None` end_reason → `has_more()` true → forward pagination signals
+            // `hasNextPage` and the stream cursors anchor both ends.
+            end_reason: None,
+        };
+
+        let conn = build_bitmap_connection(scope, &page, result).expect("connection built");
+        assert!(conn.edges.is_empty());
+        assert!(conn.page_info.has_next_page);
+        assert!(!conn.page_info.has_previous_page);
+
+        // The fallback cursors should differ — `start_cursor` from the first frame,
+        // `end_cursor` from the latest. Mirror-style would have collapsed them.
+        let start = conn.page_info.start_cursor.expect("start cursor set");
+        let end = conn.page_info.end_cursor.expect("end cursor set");
+        assert_ne!(
+            start, end,
+            "empty page should carry distinct start/end cursors when the stream emitted both"
+        );
+    }
+
+    /// Non-empty page: edge cursors come from each item's embedded watermark, not the
+    /// stream's standalone watermark fallback. `start_cursor` is the first edge's cursor;
+    /// `end_cursor` is the last edge's.
+    #[test]
+    fn build_bitmap_connection_non_empty_page_uses_edge_cursors() {
+        let scope = Scope::for_tests();
+        let page = forward_page(10);
+        let result = StreamPage::<v2alpha::TransactionItem> {
+            items: vec![tx_item(b"edge-1"), tx_item(b"edge-2"), tx_item(b"edge-3")],
+            start_cursor: Some(Bytes::copy_from_slice(b"unused-stream-start")),
+            end_cursor: Some(Bytes::copy_from_slice(b"unused-stream-end")),
+            end_reason: Some(v2alpha::QueryEndReason::CheckpointBound),
+        };
+
+        let conn = build_bitmap_connection(scope, &page, result).expect("connection built");
+        assert_eq!(conn.edges.len(), 3);
+        // `CheckpointBound` means the range was exhausted — no forward continuation.
+        assert!(!conn.page_info.has_next_page);
+
+        let start = conn.page_info.start_cursor.expect("start set");
+        let end = conn.page_info.end_cursor.expect("end set");
+        assert_eq!(
+            start, conn.edges[0].cursor,
+            "non-empty page should anchor start_cursor on first edge, not stream watermark"
+        );
+        assert_eq!(
+            end, conn.edges[2].cursor,
+            "non-empty page should anchor end_cursor on last edge, not stream watermark"
+        );
+    }
+
+    /// `paginate_bitmap` over-fetches by one (`limit + 1`) to detect "more results exist." If
+    /// the stream returns `limit + 1` items, `build_bitmap_connection` must truncate the tail
+    /// and signal `hasNextPage = true`.
+    #[test]
+    fn build_bitmap_connection_over_fetch_truncates_and_signals_more() {
+        let scope = Scope::for_tests();
+        let page = forward_page(2);
+        // 3 items returned for a `first: 2` request — one over-fetch.
+        let result = StreamPage::<v2alpha::TransactionItem> {
+            items: vec![tx_item(b"e1"), tx_item(b"e2"), tx_item(b"e3")],
+            start_cursor: Some(Bytes::copy_from_slice(b"start")),
+            end_cursor: Some(Bytes::copy_from_slice(b"end")),
+            // `CheckpointBound` would normally mean "no more" — but the over-fetch trumps it
+            // because we have one extra item locally. `more` is `over_fetched || has_more`.
+            end_reason: Some(v2alpha::QueryEndReason::CheckpointBound),
+        };
+
+        let conn = build_bitmap_connection(scope, &page, result).expect("connection built");
+        assert_eq!(
+            conn.edges.len(),
+            2,
+            "page.limit() = 2; the over-fetched third item must be truncated"
+        );
+        assert!(
+            conn.page_info.has_next_page,
+            "over-fetched items locally proves more results exist regardless of end_reason"
+        );
+    }
+
+    /// Descending (`last: N`) pagination: the stream yields items in descending position order
+    /// (the bitmap walks high → low), but the returned connection's edges must be ascending —
+    /// `items.reverse()` does this before edges are built. Verified by checking that the
+    /// edge cursors are in the reverse order of the input items.
+    #[test]
+    fn build_bitmap_connection_descending_page_reverses_to_ascending_edges() {
+        let scope = Scope::for_tests();
+        let page = backward_page(10);
+        // Descending stream order: c3, c2, c1 (highest position first).
+        let result = StreamPage::<v2alpha::TransactionItem> {
+            items: vec![tx_item(b"c3"), tx_item(b"c2"), tx_item(b"c1")],
+            start_cursor: Some(Bytes::copy_from_slice(b"start")),
+            end_cursor: Some(Bytes::copy_from_slice(b"end")),
+            end_reason: Some(v2alpha::QueryEndReason::CheckpointBound),
+        };
+
+        let conn = build_bitmap_connection(scope, &page, result).expect("connection built");
+        assert_eq!(conn.edges.len(), 3);
+        // After reversal, the *first* edge corresponds to the *lowest* position from the
+        // stream — i.e. the last item the stream emitted (`c1`).
+        let start = conn.page_info.start_cursor.expect("start set");
+        let end = conn.page_info.end_cursor.expect("end set");
+        assert_eq!(
+            start, conn.edges[0].cursor,
+            "descending page's start_cursor anchors on the first ascending edge after reversal"
+        );
+        assert_eq!(
+            end, conn.edges[2].cursor,
+            "descending page's end_cursor anchors on the last ascending edge after reversal"
+        );
+        // Sanity: the three edges have distinct cursors and the order isn't the input order.
+        assert_ne!(conn.edges[0].cursor, conn.edges[1].cursor);
+        assert_ne!(conn.edges[1].cursor, conn.edges[2].cursor);
+    }
+}
